@@ -11,18 +11,26 @@ import {
   reopenPairingLinkWithSavedHosts,
   replaceLogin,
 } from "../support/helpers/host-confirmation";
+import { installDaemonWebSocketGate } from "../support/helpers/daemon-websocket-gate";
 import { startIsolatedHostDaemon } from "../support/helpers/isolated-host-daemon";
 import { expectPendingInviteFor } from "../support/helpers/pair-device";
 import {
   confirmNewRouteToHost,
   createInviteLinkFor,
   createOwnDeviceInviteLink,
+  expectInviteJoined,
+  expectInviteNoLongerActive,
   expectInviteRefused,
   expectPastedLinkAccepted,
   expectSignedInAs,
+  joinFromAnotherBrowser,
   listPendingInvitees,
   openHostDevices,
   openPasteLink,
+  revokeInviteFor,
+  showAnotherInvite,
+  showInviteFor,
+  showNextInviteFor,
   submitPastedLink,
 } from "../support/helpers/paste-invite";
 import { expectAppRoute } from "../support/helpers/route-assertions";
@@ -153,6 +161,42 @@ test("an opened invite link asks before it replaces a saved login", async ({ pag
       await expectSignedInAs(page, "demo");
     });
   } finally {
+    await host.close();
+  }
+});
+
+test("the open invite sheet says what became of the invite", async ({ browser, page }) => {
+  const host = await startSharedHost("invite-live-status");
+  const { daemon, address } = host;
+  const ownerConnection = await installDaemonWebSocketGate(page, { port: daemon.port });
+  const invitee = await browser.newContext();
+
+  try {
+    await test.step("the owner shows demo an invite and someone else redeems it", async () => {
+      await gotoAppShell(page);
+      await openSettings(page);
+      await addDirectHostFromSettings(page, address);
+      await openHostDevices(page, daemon);
+      const link = await showInviteFor(page, "demo");
+      await joinFromAnotherBrowser(invitee, page, link);
+      await expectInviteJoined(page, "demo");
+    });
+
+    await test.step("an invite revoked elsewhere stops being offered", async () => {
+      await showNextInviteFor(page, "reviewer");
+      await revokeInviteFor(daemon, "reviewer");
+      await expectInviteNoLongerActive(page);
+    });
+
+    await test.step("a revoke missed while disconnected shows on reconnect", async () => {
+      await showAnotherInvite(page, "reviewer");
+      await ownerConnection.drop();
+      await revokeInviteFor(daemon, "reviewer");
+      ownerConnection.restore();
+      await expectInviteNoLongerActive(page);
+    });
+  } finally {
+    await invitee.close();
     await host.close();
   }
 });
