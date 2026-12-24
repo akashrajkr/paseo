@@ -15,6 +15,7 @@ import { approveClientPluginsInUi } from "../support/helpers/plugin-execution-ap
 import { withDirectoryPlugin } from "../support/helpers/plugin-timeline";
 import { createWsTextFrameDecoder } from "../support/helpers/ws-frames";
 import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-agent";
+import { seedWorkspace } from "../support/helpers/seed-client";
 import { getE2EDaemonPort, getE2EMcpRequestInit } from "../support/helpers/daemon-port";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -58,7 +59,7 @@ async function seedAnsweredAgent(title: string) {
   return agent;
 }
 
-/** Chat rows between the latest turn's summary line and its reply, in document order. */
+/** Non-reply rows between the latest turn's summary line and its reply. */
 async function rowsBetweenLatestSummaryAndReply(
   page: Page,
   replyTestId = "assistant-message",
@@ -67,7 +68,9 @@ async function rowsBetweenLatestSummaryAndReply(
     const rows = [...document.querySelectorAll("[data-message-id]")];
     const summaryRow = rows.findLastIndex((row) => row.querySelector("[data-testid=turn-summary]"));
     const replyRow = rows.findLastIndex((row) => row.querySelector(`[data-testid="${testId}"]`));
-    return replyRow - summaryRow - 1;
+    return rows
+      .slice(summaryRow + 1, replyRow)
+      .filter((row) => !row.querySelector(`[data-testid="${testId}"]`)).length;
   }, replyTestId);
 }
 
@@ -116,6 +119,75 @@ async function expandAndCollapseLongPrompt(page: Page) {
 }
 
 test.describe("Turn collapse", () => {
+  for (const withTools of [false, true]) {
+    test(`keeps original and verification replies visible (tools: ${withTools})`, async ({
+      page,
+    }, testInfo) => {
+      test.setTimeout(120_000);
+      await useChatDisplay(page, "collapseTurns");
+      const workspace = await seedWorkspace({ repoPrefix: "verification-replies-" });
+      try {
+        const agent = await workspace.client.createAgent({
+          provider: "codex",
+          cwd: workspace.repoPath,
+          workspaceId: workspace.workspaceId,
+          title: "Assistant reply visibility",
+          model: "gpt-6.1-sol",
+          modeId: "full-access",
+          initialPrompt: `turn-collapse-verification:${withTools ? "with-tools" : "no-tools"}`,
+        });
+        await workspace.client.waitForFinish(agent.id, 30_000);
+        await page.setViewportSize({ width: 1280, height: 1000 });
+        await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: agent.id });
+        await expectComposerVisible(page);
+        const original = page
+          .getByTestId("assistant-message")
+          .filter({ hasText: "Original answer:" });
+        const verification = page
+          .getByTestId("assistant-message")
+          .filter({ hasText: "Verification reply:" });
+        for (const width of [1280, 390]) {
+          await page.setViewportSize({ width, height: 1000 });
+          const screenshot = testInfo.outputPath(`replies-${width}.png`);
+          await page.screenshot({ path: screenshot, fullPage: true });
+          await testInfo.attach(`reply-visibility-${width}`, {
+            path: screenshot,
+            contentType: "image/png",
+          });
+          await expect(original).toBeVisible();
+          await expect(verification).toBeVisible();
+          await expect(original).toBeInViewport();
+          await expect(verification).toBeInViewport();
+          if (withTools) {
+            const summary = page.getByTestId("turn-summary").getByRole("button");
+            const tool = page.getByTestId("tool-call-badge");
+            await expect(summary).toBeVisible();
+            await expect(tool).toHaveCount(0);
+            await summary.click();
+            await expect(original).toBeVisible();
+            await expect(verification).toBeVisible();
+            await expect(tool).toBeVisible();
+            const expandedScreenshot = testInfo.outputPath(`details-expanded-${width}.png`);
+            await page.screenshot({ path: expandedScreenshot, fullPage: true });
+            await testInfo.attach(`details-expanded-${width}`, {
+              path: expandedScreenshot,
+              contentType: "image/png",
+            });
+            await summary.click();
+            await expect(tool).toHaveCount(0);
+          } else {
+            await expect(page.getByTestId("turn-summary")).toHaveCount(0);
+          }
+        }
+        await page.reload();
+        await expect(original).toBeVisible();
+        await expect(verification).toBeVisible();
+      } finally {
+        await workspace.cleanup();
+      }
+    });
+  }
+
   test("folds work before a plugin-rendered reply and reopens it", async ({ page }) => {
     test.setTimeout(120_000);
     await useChatDisplay(page, "collapseTurns");
@@ -159,11 +231,12 @@ export default function contribute(client) {
             await expect(summary).toBeVisible();
             await expect(reply).toContainText("(end of synthetic stream)");
             await expect.poll(() => rowsBetweenLatestSummaryAndReply(page, "plugin-reply")).toBe(0);
+            await scrollTimelineRowIntoView(page, summary);
             await summary.click();
-            await expect
-              .poll(() => rowsBetweenLatestSummaryAndReply(page, "plugin-reply"))
-              .toBeGreaterThan(0);
-            await expect(reply).toContainText("(end of synthetic stream)");
+            await expect(page.getByTestId("tool-call-badge").first()).toBeVisible();
+            await expect(page.getByTestId("plugin-reply").last()).toContainText(
+              "(end of synthetic stream)",
+            );
             await summary.click();
             await expect.poll(() => rowsBetweenLatestSummaryAndReply(page, "plugin-reply")).toBe(0);
           }
@@ -559,7 +632,9 @@ test("reasoning follows Expand thinking when opening its turn", async ({ page })
         await expect(summary).toBeVisible();
         await expect(summary).not.toContainText(/thought/i);
         await expect(reasoning).toHaveCount(0);
+        await scrollTimelineRowIntoView(page, summary);
         await summary.click();
+        await expect(page.getByTestId("tool-call-badge").first()).toBeVisible();
         await expect(reasoning).toHaveCount(autoExpandReasoning ? 1 : 0);
         await expect.poll(() => groupedToolsInsideLatestTurn(page)).toEqual([]);
         await openOneToolOutput(page);

@@ -49,6 +49,57 @@ function respond(method, params) {
           method: "turn/started",
           params: { threadId: params.threadId, turn: { id: turnId } },
         });
+        const prompt = (params.input ?? [])
+          .filter((item) => item.type === "text")
+          .map((item) => item.text)
+          .join("\n");
+        const verification = prompt.startsWith("turn-collapse-verification:");
+        if (verification) {
+          send({
+            method: "item/completed",
+            params: {
+              threadId: params.threadId,
+              turnId,
+              item: {
+                id: randomUUID(),
+                type: "agentMessage",
+                text: "Original answer: every assistant reply should remain visible.",
+              },
+            },
+          });
+          if (prompt.includes("with-tools")) {
+            const command = {
+              id: randomUUID(),
+              type: "commandExecution",
+              command: "printf 'verification complete'",
+              cwd: params.cwd ?? process.cwd(),
+              processId: null,
+              commandActions: [],
+            };
+            send({
+              method: "item/started",
+              params: {
+                threadId: params.threadId,
+                turnId,
+                item: { ...command, status: "inProgress" },
+              },
+            });
+            send({
+              method: "item/completed",
+              params: {
+                threadId: params.threadId,
+                turnId,
+                item: {
+                  ...command,
+                  status: "completed",
+                  aggregatedOutput: "verification complete",
+                  exitCode: 0,
+                  durationMs: 1,
+                },
+              },
+            });
+          }
+        }
         send({
           method: "item/completed",
           params: {
@@ -57,7 +108,9 @@ function respond(method, params) {
             item: {
               id: randomUUID(),
               type: "agentMessage",
-              text: "Ready to work on this project.",
+              text: verification
+                ? "Verification reply: checks complete."
+                : "Ready to work on this project.",
             },
           },
         });
